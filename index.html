@@ -1,0 +1,113 @@
+<!doctype html>
+<!--
+  Hospital Signage - slideshow page for Chromecasts (TEST VERSION).
+  Hosted on any HTTPS site (e.g. GitHub Pages) and registered as a Custom Receiver in the
+  Google Cast SDK Developer Console. The site PC sends each picture to it in pieces over the
+  Chromecast connection, so the Chromecast never has to download anything from the site PC
+  (which is why no certificate is needed on the site PC). Pictures change with a cross-fade.
+
+  Messages (namespace urn:x-cast:signage.slides), each answered with {type:"OK"} or {type:"ERROR"}:
+    {type:"BEGIN", id, mime, size, chunks}   start receiving a picture
+    {type:"CHUNK", id, i, data}              one piece (base64)
+    {type:"SHOW", id, fade, fit}             cross-fade to a received picture (fade in ms; fit "contain"|"cover")
+  Open with ?test in a normal browser to try the cross-fade without a Chromecast.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Signage</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  .layer { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: 0; transition-property: opacity; transition-timing-function: ease-in-out; }
+  .layer.cover { object-fit: cover; }
+  .layer.on { opacity: 1; }
+  #wait { position: absolute; inset: 0; display: grid; place-items: center; color: #666; font: 28px/1.4 system-ui, sans-serif; }
+</style>
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head>
+<body>
+<div id="wait">Waiting for slides…</div>
+<img class="layer" id="a" alt="">
+<img class="layer" id="b" alt="">
+<script>
+'use strict';
+const NS = 'urn:x-cast:signage.slides';
+const TEST = /[?&]test\b/.test(location.search);
+const incoming = new Map(); // id -> { mime, chunks: [] , total }
+const ready = new Map();    // id -> object URL (kept small: see trim())
+let front = document.getElementById('a');
+let back = document.getElementById('b');
+let shownId = null;
+
+function trim() {
+  // Keep only the picture on screen and the two most recent others.
+  const keep = new Set([shownId, ...[...ready.keys()].slice(-2)]);
+  for (const [id, url] of ready) if (!keep.has(id)) { URL.revokeObjectURL(url); ready.delete(id); }
+}
+
+async function handle(m) {
+  if (m.type === 'BEGIN') {
+    if (!m.id || !(m.chunks > 0) || m.chunks > 2000) throw new Error('bad BEGIN');
+    incoming.set(m.id, { mime: m.mime || 'image/jpeg', total: m.chunks, chunks: new Array(m.chunks), got: 0 });
+    return {};
+  }
+  if (m.type === 'CHUNK') {
+    const p = incoming.get(m.id);
+    if (!p) throw new Error('unknown picture');
+    if (!p.chunks[m.i]) p.got++;
+    const bin = atob(m.data);
+    const bytes = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+    p.chunks[m.i] = bytes;
+    if (p.got === p.total) {
+      ready.set(m.id, URL.createObjectURL(new Blob(p.chunks, { type: p.mime })));
+      incoming.delete(m.id);
+      trim();
+      return { complete: true };
+    }
+    return { complete: false };
+  }
+  if (m.type === 'SHOW') {
+    const url = ready.get(m.id);
+    if (!url) throw new Error('picture not received');
+    const fade = Math.max(0, Math.min(5000, Number(m.fade) || 0));
+    back.style.transitionDuration = front.style.transitionDuration = fade + 'ms';
+    back.classList.toggle('cover', m.fit === 'cover');
+    back.src = url;
+    try { await back.decode(); } catch (_) { throw new Error('the Chromecast could not open this picture'); }
+    document.getElementById('wait').style.display = 'none';
+    back.classList.add('on');
+    front.classList.remove('on');
+    [front, back] = [back, front];
+    shownId = m.id;
+    trim();
+    return { shown: m.id };
+  }
+  throw new Error('unknown message ' + m.type);
+}
+
+async function reply(m, send) {
+  try { send({ type: 'OK', requestId: m.requestId, ...(await handle(m)) }); }
+  catch (e) { send({ type: 'ERROR', requestId: m.requestId, reason: e.message }); }
+}
+
+if (TEST) {
+  // Browser test mode: window.signageTest(message) returns the reply.
+  window.signageTest = (m) => new Promise((resolve) => reply(m, resolve));
+  document.getElementById('wait').textContent = 'Test mode: waiting for slides…';
+} else {
+  const context = cast.framework.CastReceiverContext.getInstance();
+  context.addCustomMessageListener(NS, (event) => {
+    const m = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+    reply(m, (obj) => context.sendCustomMessage(NS, event.senderId, obj));
+  });
+  const options = new cast.framework.CastReceiverOptions();
+  options.disableIdleTimeout = true;   // stay on screen with no sender connected
+  options.maxInactivity = 3600;        // don't drop the site PC for being quiet between slides
+  options.customNamespaces = { [NS]: cast.framework.system.MessageType.JSON };
+  options.skipPlayersLoad = true;      // pictures only; no media player needed
+  context.start(options);
+}
+</script>
+</body>
+</html>
